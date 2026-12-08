@@ -1,6 +1,6 @@
 # PhaguSynth Backend Container (Self-Contained for Google Cloud Run from backend/)
 # Deploy directly from backend/:
-#   gcloud run deploy phagusynth-api --source ./backend --region us-central1 --allow-unauthenticated --memory 4Gi --cpu 2 --timeout 900 --no-cpu-throttling
+#   gcloud run deploy phagusynth-backend --source ./backend --region europe-west1 --allow-unauthenticated --memory 4Gi --cpu 2 --timeout 900 --no-cpu-throttling
 FROM python:3.11-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
