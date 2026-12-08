@@ -52,7 +52,7 @@ from backend.database import (
     save_batch_record,
 )
 from backend.engine.recipe import PhysicsParams, SceneGraphRecipe, generate_recipe
-from backend.eval.arena import evaluate_task_across_models
+from backend.eval.arena import evaluate_task_across_models, verify_provider_key
 from backend.eval.tasks import compile_tasks
 from backend.gpu_renderer.renderer import (
     get_gpu_engine,
@@ -684,6 +684,14 @@ async def _run_arena_job(run_id: str, req: ArenaStartRequest) -> None:
 
     await complete_eval_run(run_id, "completed")
     run_state["status"] = "completed"
+
+
+@app.post("/api/arena/verify-key")
+async def verify_arena_key(payload: Dict[str, str]) -> Dict[str, Any]:
+    """Validate a pasted VLM provider key before starting a live benchmark run."""
+    provider = (payload.get("provider") or "").strip().lower()
+    api_key = payload.get("api_key") or ""
+    return await verify_provider_key(provider, api_key)
 
 
 @app.post("/api/arena/start")

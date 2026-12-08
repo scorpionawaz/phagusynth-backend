@@ -92,6 +92,8 @@ def has_live_api_key(model_id: str, override_keys: Dict[str, str] | None = None)
     spec = get_model_registry().get(model_id)
     if not spec:
         return False
-    if override_keys and override_keys.get(spec.provider):
-        return True
-    return bool(os.environ.get(spec.env_key))
+    if override_keys:
+        val = (override_keys.get(spec.provider) or "").strip()
+        if val:
+            return True
+    return bool((os.environ.get(spec.env_key) or "").strip())

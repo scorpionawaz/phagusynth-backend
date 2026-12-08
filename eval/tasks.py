@@ -226,9 +226,16 @@ def parse_dosage_mg(text: str) -> Optional[int]:
 
 
 def parse_bbox(text: str) -> Optional[List[int]]:
-    """Extract [ymin, xmin, ymax, xmax] bounding box from text."""
+    """Extract [ymin, xmin, ymax, xmax] bounding box (supports 0..1000 ints or 0.0..1.0 floats)."""
     if not text:
         return None
+    m_float = re.search(
+        r"\[\s*(0?\.\d+|1(?:\.0+)?)\s*,\s*(0?\.\d+|1(?:\.0+)?)\s*,\s*(0?\.\d+|1(?:\.0+)?)\s*,\s*(0?\.\d+|1(?:\.0+)?)\s*\]",
+        text,
+    )
+    if m_float:
+        return [int(round(float(m_float.group(i)) * 1000.0)) for i in range(1, 5)]
+
     m = re.search(r"\[\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\]", text)
     if m:
         return [int(m.group(i)) for i in range(1, 5)]

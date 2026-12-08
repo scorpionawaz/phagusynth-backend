@@ -139,50 +139,95 @@ def _simulate_physics_grounded_response(
     return str(miss_box), latency_ms, tokens
 
 
+def _clean_api_key(raw: Optional[str]) -> str:
+    """Normalize pasted API keys by trimming whitespace, quotes, and accidental 'Bearer ' prefixes."""
+    if not raw:
+        return ""
+    s = raw.strip().strip('"').strip("'").strip()
+    if s.lower().startswith("bearer "):
+        s = s[7:].strip().strip('"').strip("'").strip()
+    return s
+
+
+def _build_task_prompt(category: str, question: str) -> str:
+    """Build crisp deterministic formatting constraints so frontier VLMs answer without prose wrappers."""
+    format_hints = {
+        "glare_micro_ocr": "Return ONLY the expiry date formatted strictly as MM/YY (example: 04/28).",
+        "spatial_counting": "Return ONLY a single integer count (example: 6).",
+        "section_inventory": "Return ONLY a single integer count (example: 4).",
+        "dosage_safety": "Return ONLY the dosage with unit 'mg' (example: 500 mg).",
+        "spatial_grounding": "Return ONLY a JSON array [ymin, xmin, ymax, xmax] with integers scaled 0 to 1000 (example: [420, 180, 560, 310]).",
+    }
+    hint = format_hints.get(category, "Answer concisely with the exact requested value only.")
+    return (
+        "You are a pharmaceutical packaging forensics inspector. "
+        f"{hint}\nQuestion: {question}"
+    )
+
+
+def _extract_gemini_text(data: Dict[str, Any]) -> str:
+    """Extract non-thought text across Gemini response parts safely."""
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Gemini returned no candidates: {str(data)[:220]}")
+    content = candidates[0].get("content") or {}
+    parts = content.get("parts") or []
+    texts = [str(p.get("text", "")).strip() for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")]
+    if not texts:
+        texts = [str(p.get("text", "")).strip() for p in parts if isinstance(p, dict) and p.get("text")]
+    out = " ".join(t for t in texts if t).strip()
+    if not out:
+        finish = candidates[0].get("finishReason", "UNKNOWN")
+        raise RuntimeError(f"Gemini empty text (finishReason={finish})")
+    return out
+
+
+def _format_http_error(resp: httpx.Response) -> str:
+    """Extract concise API error message from HTTP error responses."""
+    try:
+        j = resp.json()
+        if isinstance(j, dict):
+            err = j.get("error")
+            if isinstance(err, dict):
+                return f"HTTP {resp.status_code}: {err.get('message') or err.get('code') or str(err)[:200]}"
+            if "message" in j:
+                return f"HTTP {resp.status_code}: {j['message']}"
+    except Exception:
+        pass
+    return f"HTTP {resp.status_code}: {resp.text[:200]}"
+
+
+_OPENROUTER_SLUGS: Dict[str, str] = {
+    "gemini-2.5-flash": "google/gemini-2.5-flash",
+    "gpt-4o": "openai/gpt-4o",
+    "claude-3-7-sonnet": "anthropic/claude-3.7-sonnet",
+    "qwen2.5-vl-72b": "qwen/qwen2.5-vl-72b-instruct",
+}
+
+
 async def _call_live_vlm_api(
     client: httpx.AsyncClient,
     model_id: str,
     image_jpeg_b64: str,
     question: str,
     api_keys: Dict[str, str],
+    category: str = "",
 ) -> tuple[str, int]:
     spec = get_model_registry()[model_id]
-    key = api_keys.get(spec.provider) or os.environ.get(spec.env_key, "")
-    system_prompt = (
-        "You are a pharmaceutical packaging forensics inspector. "
-        "Answer concisely with the exact requested value only."
-    )
-    full_prompt = f"{system_prompt}\nQuestion: {question}"
+    key = _clean_api_key(api_keys.get(spec.provider)) or _clean_api_key(os.environ.get(spec.env_key, ""))
+    if not key:
+        raise ValueError(f"No API key configured for {spec.provider}")
 
-    if spec.provider == "gemini":
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{spec.api_model}:generateContent?key={key}"
-        payload = {
-            "contents": [{
-                "parts": [
-                    {"text": full_prompt},
-                    {"inline_data": {"mime_type": "image/jpeg", "data": image_jpeg_b64}},
-                ]
-            }],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 64},
-        }
-        r = await client.post(url, json=payload, timeout=30.0)
-        r.raise_for_status()
-        data = r.json()
-        txt = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        toks = data.get("usageMetadata", {}).get("totalTokenCount", 0)
-        return txt, int(toks)
+    full_prompt = _build_task_prompt(category, question)
 
-    if spec.provider in ("openai", "qwen"):
-        base = (
-            "https://api.openai.com/v1/chat/completions"
-            if spec.provider == "openai"
-            else os.environ.get("QWEN_BASE_URL", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions")
-        )
+    # Seamless OpenRouter detection when user pastes an sk-or-v1-... key into any model slot
+    if key.startswith("sk-or-"):
+        or_model = _OPENROUTER_SLUGS.get(model_id, spec.api_model)
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         payload = {
-            "model": spec.api_model,
+            "model": or_model,
             "temperature": 0.0,
-            "max_tokens": 64,
+            "max_tokens": 128,
             "messages": [{
                 "role": "user",
                 "content": [
@@ -191,12 +236,78 @@ async def _call_live_vlm_api(
                 ],
             }],
         }
-        r = await client.post(base, headers=headers, json=payload, timeout=30.0)
-        r.raise_for_status()
+        r = await client.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=45.0)
+        if r.status_code >= 400:
+            raise RuntimeError(_format_http_error(r))
         data = r.json()
         txt = data["choices"][0]["message"]["content"].strip()
         toks = data.get("usage", {}).get("total_tokens", 0)
         return txt, int(toks)
+
+    if spec.provider == "gemini":
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{spec.api_model}:generateContent?key={key}"
+        gen_cfg: Dict[str, Any] = {"temperature": 0.0, "maxOutputTokens": 256}
+        if "2.5" in spec.api_model:
+            # Disable internal thinking budget so Gemini 2.5 Flash returns concise vision answers fast without token starvation
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        payload = {
+            "contents": [{
+                "parts": [
+                    {"text": full_prompt},
+                    {"inline_data": {"mime_type": "image/jpeg", "data": image_jpeg_b64}},
+                ]
+            }],
+            "generationConfig": gen_cfg,
+        }
+        r = await client.post(url, json=payload, timeout=45.0)
+        if r.status_code == 400 and "thinkingConfig" in r.text:
+            gen_cfg.pop("thinkingConfig", None)
+            r = await client.post(url, json=payload, timeout=45.0)
+        if r.status_code >= 400:
+            raise RuntimeError(_format_http_error(r))
+        data = r.json()
+        txt = _extract_gemini_text(data)
+        toks = data.get("usageMetadata", {}).get("totalTokenCount", 0)
+        return txt, int(toks)
+
+    if spec.provider in ("openai", "qwen"):
+        if spec.provider == "openai":
+            endpoints = ["https://api.openai.com/v1/chat/completions"]
+        else:
+            custom_qwen = os.environ.get("QWEN_BASE_URL")
+            endpoints = (
+                [custom_qwen]
+                if custom_qwen
+                else [
+                    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions",
+                    "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+                ]
+            )
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        payload = {
+            "model": spec.api_model,
+            "temperature": 0.0,
+            "max_tokens": 128,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": full_prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_jpeg_b64}"}},
+                ],
+            }],
+        }
+        last_err = ""
+        for ep in endpoints:
+            r = await client.post(ep, headers=headers, json=payload, timeout=45.0)
+            if r.status_code < 400:
+                data = r.json()
+                txt = data["choices"][0]["message"]["content"].strip()
+                toks = data.get("usage", {}).get("total_tokens", 0)
+                return txt, int(toks)
+            last_err = _format_http_error(r)
+            if r.status_code not in (401, 403):
+                break
+        raise RuntimeError(last_err)
 
     if spec.provider == "anthropic":
         url = "https://api.anthropic.com/v1/messages"
@@ -205,30 +316,113 @@ async def _call_live_vlm_api(
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
-        payload = {
-            "model": spec.api_model,
-            "max_tokens": 64,
-            "temperature": 0.0,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image",
-                        "source": {"type": "base64", "media_type": "image/jpeg", "data": image_jpeg_b64},
-                    },
-                    {"type": "text", "text": full_prompt},
-                ],
-            }],
-        }
-        r = await client.post(url, headers=headers, json=payload, timeout=30.0)
-        r.raise_for_status()
-        data = r.json()
-        txt = data["content"][0]["text"].strip()
-        usage = data.get("usage", {})
-        toks = int(usage.get("input_tokens", 0)) + int(usage.get("output_tokens", 0))
-        return txt, toks
+        candidate_models = [spec.api_model, "claude-sonnet-4-20250514", "claude-3-5-sonnet-latest"]
+        last_err = ""
+        for claude_model in dict.fromkeys(candidate_models):
+            payload = {
+                "model": claude_model,
+                "max_tokens": 128,
+                "temperature": 0.0,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/jpeg", "data": image_jpeg_b64},
+                        },
+                        {"type": "text", "text": full_prompt},
+                    ],
+                }],
+            }
+            r = await client.post(url, headers=headers, json=payload, timeout=45.0)
+            if r.status_code < 400:
+                data = r.json()
+                txt = data["content"][0]["text"].strip()
+                usage = data.get("usage", {})
+                toks = int(usage.get("input_tokens", 0)) + int(usage.get("output_tokens", 0))
+                return txt, toks
+            last_err = _format_http_error(r)
+            if r.status_code != 404:
+                break
+        raise RuntimeError(last_err)
 
     raise ValueError(f"Unsupported provider {spec.provider}")
+
+
+async def verify_provider_key(provider: str, raw_key: Optional[str]) -> Dict[str, Any]:
+    """Validate a user-supplied or environment VLM API key via a tiny lightweight probe."""
+    env_fallback = {
+        "gemini": "GEMINI_API_KEY",
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "qwen": "QWEN_API_KEY",
+    }.get(provider, "")
+    key = _clean_api_key(raw_key) or _clean_api_key(os.environ.get(env_fallback, ""))
+    if not key:
+        return {"valid": False, "provider": provider, "detail": "No API key provided"}
+
+    async with httpx.AsyncClient() as client:
+        try:
+            if key.startswith("sk-or-"):
+                r = await client.get(
+                    "https://openrouter.ai/api/v1/auth/key",
+                    headers={"Authorization": f"Bearer {key}"},
+                    timeout=12.0,
+                )
+                return {
+                    "valid": r.status_code < 400,
+                    "provider": provider,
+                    "detail": "OpenRouter key verified" if r.status_code < 400 else _format_http_error(r),
+                }
+
+            if provider == "gemini":
+                r = await client.get(
+                    f"https://generativelanguage.googleapis.com/v1beta/models?key={key}",
+                    timeout=12.0,
+                )
+                return {
+                    "valid": r.status_code < 400,
+                    "provider": provider,
+                    "detail": "Gemini API key verified" if r.status_code < 400 else _format_http_error(r),
+                }
+
+            if provider == "openai":
+                r = await client.get(
+                    "https://api.openai.com/v1/models",
+                    headers={"Authorization": f"Bearer {key}"},
+                    timeout=12.0,
+                )
+                return {
+                    "valid": r.status_code < 400,
+                    "provider": provider,
+                    "detail": "OpenAI API key verified" if r.status_code < 400 else _format_http_error(r),
+                }
+
+            if provider == "anthropic":
+                r = await client.get(
+                    "https://api.anthropic.com/v1/models",
+                    headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+                    timeout=12.0,
+                )
+                return {
+                    "valid": r.status_code < 400,
+                    "provider": provider,
+                    "detail": "Anthropic API key verified" if r.status_code < 400 else _format_http_error(r),
+                }
+
+            if provider == "qwen":
+                for ep in (
+                    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models",
+                    "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
+                ):
+                    r = await client.get(ep, headers={"Authorization": f"Bearer {key}"}, timeout=12.0)
+                    if r.status_code < 400:
+                        return {"valid": True, "provider": provider, "detail": "Qwen / DashScope key verified"}
+                return {"valid": False, "provider": provider, "detail": _format_http_error(r)}
+
+            return {"valid": False, "provider": provider, "detail": f"Unknown provider: {provider}"}
+        except Exception as exc:
+            return {"valid": False, "provider": provider, "detail": f"Network error: {exc}"}
 
 
 async def evaluate_task_across_models(
@@ -250,7 +444,9 @@ async def evaluate_task_across_models(
         mode = "live_api" if live else "physics_sim"
         try:
             if live:
-                raw, tokens = await _call_live_vlm_api(client, mid, image_jpeg_b64, task.question, keys)
+                raw, tokens = await _call_live_vlm_api(
+                    client, mid, image_jpeg_b64, task.question, keys, category=task.category
+                )
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             else:
                 await asyncio.sleep(0.03)  # Yield control for smooth WebSocket streaming
