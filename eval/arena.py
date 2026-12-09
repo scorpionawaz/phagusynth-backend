@@ -57,7 +57,7 @@ _MODEL_PROFILES: Dict[str, Dict[str, float]] = {
 
 _GEMINI_RATE_LOCK = asyncio.Lock()
 _LAST_GEMINI_CALL_TS = 0.0
-_GEMINI_FREE_TIER_MIN_INTERVAL_SEC = 4.2  # ~14 RPM max, safely below 15 RPM free-tier cap
+_GEMINI_FREE_TIER_MIN_INTERVAL_SEC = 0.25  # Tier 1 pacing (supports high RPM while keeping burst spacing gentle)
 
 
 def _simulate_physics_grounded_response(
@@ -358,6 +358,60 @@ async def _respect_gemini_free_tier_pace(rate_limit_free_tier: bool) -> None:
         _LAST_GEMINI_CALL_TS = time.monotonic()
 
 
+def _apply_gemini_thinking_config(api_model: str, gen_cfg: Dict[str, Any]) -> None:
+    """Configure minimal/low thinking overhead per Gemini generation to prevent MAX_TOKENS starvation."""
+    low = (api_model or "").lower()
+    if "gemini-3" in low or "gemini-4" in low or "omni" in low:
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+    elif "2.5-flash" in low and "pro" not in low:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    elif "2.5-pro" in low:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 256}
+
+
+async def _post_gemini_generate_content(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: Dict[str, str],
+    payload: Dict[str, Any],
+    key: str,
+    rate_limit_free_tier: bool,
+) -> Dict[str, Any]:
+    """Call Gemini generateContent with thinkingConfig fallback, 429 retry, and MAX_TOKENS recovery."""
+    gen_cfg = payload.setdefault("generationConfig", {})
+    max_tokens_bumped = False
+    r = None
+    for attempt in range(3):
+        await _respect_gemini_free_tier_pace(rate_limit_free_tier)
+        r = await client.post(url, headers=headers, json=payload, timeout=90.0)
+        if r.status_code == 400 and "thinkingConfig" in gen_cfg:
+            gen_cfg.pop("thinkingConfig", None)
+            r = await client.post(url, headers=headers, json=payload, timeout=90.0)
+        if r.status_code == 429 and attempt < 2:
+            await asyncio.sleep(3.0)
+            continue
+        if r.status_code >= 400:
+            raise RuntimeError(_format_http_error(r, key))
+        data = r.json()
+        candidates = data.get("candidates") or []
+        if candidates:
+            c0 = candidates[0]
+            parts = (c0.get("content") or {}).get("parts") or []
+            has_usable = any(
+                isinstance(p, dict) and (p.get("functionCall") or (p.get("text") and not p.get("thought")))
+                for p in parts
+            )
+            if not has_usable and c0.get("finishReason") == "MAX_TOKENS" and not max_tokens_bumped:
+                gen_cfg["maxOutputTokens"] = 16384
+                max_tokens_bumped = True
+                continue
+        return data
+    assert r is not None
+    if r.status_code >= 400:
+        raise RuntimeError(_format_http_error(r, key))
+    return r.json()
+
+
 async def _dispatch_tool_call(
     client: httpx.AsyncClient,
     model_id: str,
@@ -377,7 +431,7 @@ async def _dispatch_tool_call(
     if not key:
         raise ValueError(f"No API key configured for {spec.provider}")
 
-    max_out = min(4096, 600 * max(1, len(images_b64)))
+    max_out = min(16384, max(4096, 2048 * max(1, len(images_b64))))
 
     if key.startswith("sk-or-"):
         or_model = _OPENROUTER_SLUGS.get(resolved_id, spec.api_model)
@@ -411,8 +465,7 @@ async def _dispatch_tool_call(
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{spec.api_model}:generateContent"
         gem_headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
         gen_cfg: Dict[str, Any] = {"temperature": 0.0, "maxOutputTokens": max_out}
-        if "2.5-flash" in spec.api_model and "pro" not in spec.api_model:
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        _apply_gemini_thinking_config(spec.api_model, gen_cfg)
         gem_parts: List[Dict[str, Any]] = [{"text": prompt}]
         for idx, b64 in enumerate(images_b64):
             if len(images_b64) > 1:
@@ -435,21 +488,9 @@ async def _dispatch_tool_call(
             },
             "generationConfig": gen_cfg,
         }
-        r = None
-        for attempt in range(2):
-            await _respect_gemini_free_tier_pace(rate_limit_free_tier)
-            r = await client.post(url, headers=gem_headers, json=payload, timeout=60.0)
-            if r.status_code == 400 and "thinkingConfig" in gen_cfg:
-                gen_cfg.pop("thinkingConfig", None)
-                r = await client.post(url, headers=gem_headers, json=payload, timeout=60.0)
-            if r.status_code == 429 and attempt == 0:
-                await asyncio.sleep(5.0)
-                continue
-            break
-        assert r is not None
-        if r.status_code >= 400:
-            raise RuntimeError(_format_http_error(r, key))
-        data = r.json()
+        data = await _post_gemini_generate_content(
+            client, url, gem_headers, payload, key, rate_limit_free_tier
+        )
         toks = int(data.get("usageMetadata", {}).get("totalTokenCount", 0))
         candidates = data.get("candidates") or []
         parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
@@ -615,10 +656,8 @@ async def _call_live_vlm_api(
     if spec.provider == "gemini":
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{spec.api_model}:generateContent"
         gem_headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
-        gen_cfg: Dict[str, Any] = {"temperature": 0.0, "maxOutputTokens": 256}
-        if "2.5-flash" in spec.api_model and "pro" not in spec.api_model:
-            # Disable internal thinking budget so Gemini 2.5 Flash returns concise vision answers fast without token starvation
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        gen_cfg: Dict[str, Any] = {"temperature": 0.0, "maxOutputTokens": 2048}
+        _apply_gemini_thinking_config(spec.api_model, gen_cfg)
         payload = {
             "contents": [{
                 "parts": [
@@ -628,13 +667,9 @@ async def _call_live_vlm_api(
             }],
             "generationConfig": gen_cfg,
         }
-        r = await client.post(url, headers=gem_headers, json=payload, timeout=45.0)
-        if r.status_code == 400 and "thinkingConfig" in gen_cfg:
-            gen_cfg.pop("thinkingConfig", None)
-            r = await client.post(url, headers=gem_headers, json=payload, timeout=45.0)
-        if r.status_code >= 400:
-            raise RuntimeError(_format_http_error(r, key))
-        data = r.json()
+        data = await _post_gemini_generate_content(
+            client, url, gem_headers, payload, key, False
+        )
         txt = _extract_gemini_text(data)
         toks = data.get("usageMetadata", {}).get("totalTokenCount", 0)
         return txt, int(toks)
