@@ -116,6 +116,8 @@ class CustomSectionSpec(BaseModel):
 class PhysicsParams(BaseModel):
     glare_intensity: float = Field(0.45, ge=0.0, le=1.0)
     crinkle_depth: float = Field(0.35, ge=0.0, le=1.0)
+    fold_count: int = Field(1, ge=0, le=4)
+    fold_angle_deg: float = Field(34.0, ge=0.0, le=55.0)
     camera_tilt_deg: float = Field(12.0, ge=0.0, le=45.0)
     popped_ratio: float = Field(0.30, ge=0.0, le=0.9)
     crushed_ratio: float = Field(0.10, ge=0.0, le=0.5)
@@ -250,7 +252,7 @@ def classify_degradation_bucket(physics: PhysicsParams) -> str:
     """Assign a canonical degradation bucket matching Module 4 specs."""
     if physics.camera_tilt_deg >= 24.0:
         return "extreme_angle"
-    if physics.crinkle_depth >= 0.55:
+    if physics.crinkle_depth >= 0.55 or (physics.fold_count >= 2 and physics.fold_angle_deg >= 32.0):
         return "heavy_crinkle"
     if physics.glare_intensity >= 0.55:
         return "high_glare"
@@ -573,9 +575,9 @@ def generate_recipe(
             rotation_deg=exp_rot,
             on_crimp_seam=True,
             bbox_prewarp=[
-                int(round((strip_top + 0.04) * 1000)),
+                int(round((strip_top + 0.125) * 1000)),
                 crimp_x0 + 8,
-                int(round((strip_top + 0.31) * 1000)) if exp_rot == 90 else int(round((strip_top + 0.16) * 1000)),
+                int(round((strip_top + 0.375) * 1000)) if exp_rot == 90 else int(round((strip_top + 0.245) * 1000)),
                 crimp_x1 - 6,
             ],
         ),
@@ -585,9 +587,9 @@ def generate_recipe(
             rotation_deg=exp_rot,
             on_crimp_seam=True,
             bbox_prewarp=[
-                int(round((strip_top + 0.34) * 1000)) if exp_rot == 90 else int(round((strip_top + 0.21) * 1000)),
+                int(round((strip_top + 0.405) * 1000)) if exp_rot == 90 else int(round((strip_top + 0.285) * 1000)),
                 crimp_x0 + 8,
-                int(round((strip_top + 0.58) * 1000)) if exp_rot == 90 else int(round((strip_top + 0.32) * 1000)),
+                int(round((strip_top + 0.605) * 1000)) if exp_rot == 90 else int(round((strip_top + 0.400) * 1000)),
                 crimp_x1 - 6,
             ],
         ),

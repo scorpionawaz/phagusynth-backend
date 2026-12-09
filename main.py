@@ -20,11 +20,11 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import httpx
 import numpy as np
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -40,6 +40,8 @@ from backend.config import (
     get_cors_origins,
     get_model_registry,
     has_live_api_key,
+    resolve_model_id,
+    resolve_vlm_spec,
 )
 from backend.database import (
     complete_eval_run,
@@ -52,7 +54,14 @@ from backend.database import (
     save_batch_record,
 )
 from backend.engine.recipe import PhysicsParams, SceneGraphRecipe, generate_recipe
-from backend.eval.arena import evaluate_task_across_models, verify_provider_key
+from backend.eval.arena import (
+    evaluate_multi_image_bundle_across_models,
+    evaluate_strip_bundle_across_models,
+    evaluate_task_across_models,
+    list_gemini_vision_models,
+    verify_provider_key,
+)
+from backend.eval.pdf_report import generate_arena_pdf_report
 from backend.eval.tasks import compile_tasks
 from backend.gpu_renderer.renderer import (
     get_gpu_engine,
@@ -117,9 +126,11 @@ class BatchStartRequest(BaseModel):
 
 class ArenaStartRequest(BaseModel):
     models: List[str] = Field(
-        default_factory=lambda: ["gemini-2.5-flash", "gpt-4o", "claude-3-7-sonnet", "qwen2.5-vl-72b"]
+        default_factory=lambda: ["gemini-3.5-flash-lite", "gpt-4o", "claude-3-7-sonnet", "qwen2.5-vl-72b"]
     )
-    num_strips: int = Field(8, ge=1, le=40)
+    num_strips: int = Field(15, ge=1, le=25)
+    images_per_call: int = Field(5, ge=1, le=5)
+    benchmark_mode: Literal["cost_saving", "express"] = "express"
     physics_mode: str = "degradation_sweep"  # "degradation_sweep" | "custom"
     custom_physics: Optional[PhysicsParams] = None
     task_categories: Optional[List[str]] = None
@@ -251,6 +262,8 @@ def _jitter_physics(base: PhysicsParams, rng: random.Random) -> PhysicsParams:
         update={
             "glare_intensity": round(max(0.0, min(1.0, base.glare_intensity + rng.uniform(-0.22, 0.22))), 3),
             "crinkle_depth": round(max(0.0, min(1.0, base.crinkle_depth + rng.uniform(-0.20, 0.20))), 3),
+            "fold_count": max(0, min(4, base.fold_count + rng.choice([-1, 0, 0, 1]))),
+            "fold_angle_deg": round(max(0.0, min(55.0, base.fold_angle_deg + rng.uniform(-10.0, 12.0))), 1),
             "camera_tilt_deg": round(max(0.0, min(42.0, base.camera_tilt_deg + rng.uniform(-8.0, 10.0))), 2),
             "sensor_noise": round(max(0.0, min(1.0, base.sensor_noise + rng.uniform(-0.08, 0.10))), 3),
         }
@@ -565,6 +578,8 @@ async def _run_arena_job(run_id: str, req: ArenaStartRequest) -> None:
             phys = PhysicsParams(
                 glare_intensity=round(0.10 + 0.85 * t, 3),
                 crinkle_depth=round(0.10 + 0.80 * t, 3),
+                fold_count=0 if t < 0.15 else (1 if t < 0.50 else (2 if t < 0.82 else 3)),
+                fold_angle_deg=round(10.0 + 38.0 * t, 1),
                 camera_tilt_deg=round(4.0 + 32.0 * t, 2),
                 popped_ratio=0.32,
                 crushed_ratio=0.10,
@@ -589,100 +604,281 @@ async def _run_arena_job(run_id: str, req: ArenaStartRequest) -> None:
     render_res = await asyncio.to_thread(engine.render_batch, recipes, False, True)
     imgs_np = render_res.images_uint8.numpy()
 
-    all_items = []
+    strip_batches = []
     allowed_cats = set(req.task_categories) if req.task_categories else None
+    is_cost_saving = req.benchmark_mode == "cost_saving"
+    chunk_n = max(1, min(req.images_per_call, 5))
+    jpg_quality = 76 if is_cost_saving and chunk_n > 1 else (80 if is_cost_saving else 86)
+    total_tasks = 0
+
     for idx, rec in enumerate(render_res.recipes):
         img_name = f"{rec.recipe_id}.jpg"
         img_path = arena_dir / img_name
         jpg_bytes = tensor_to_jpeg_bytes(imgs_np[idx], quality=90)
         await asyncio.to_thread(img_path.write_bytes, jpg_bytes)
         img_url = f"/outputs/arena/{run_id}/{img_name}"
-        img_b64 = tensor_to_jpeg_b64(imgs_np[idx], quality=88)
+        img_b64 = tensor_to_jpeg_b64(imgs_np[idx], quality=jpg_quality)
 
         tasks = compile_tasks(rec)
         if allowed_cats:
             tasks = [t for t in tasks if t.category in allowed_cats]
-        for t in tasks:
-            all_items.append((rec, t, img_url, img_b64))
+        if tasks:
+            strip_batches.append((rec, tasks, img_url, img_b64))
+            total_tasks += len(tasks)
 
-    run_state["total_tasks"] = len(all_items)
-    await create_eval_run(run_id, req.models, len(all_items))
+    run_state["total_tasks"] = total_tasks
+    await create_eval_run(run_id, req.models, total_tasks)
+
+    scans_report: List[Dict[str, Any]] = []
+    step_counter = 0
+    global_img_idx = 0
+    call_counter = 0
 
     async with httpx.AsyncClient() as client:
-        for step_idx, (rec, task, img_url, img_b64) in enumerate(all_items):
-            preds = await evaluate_task_across_models(
+        for chunk_start in range(0, len(strip_batches), chunk_n):
+            chunk_items = strip_batches[chunk_start : chunk_start + chunk_n]
+            eval_input = [(r, t_list, b64) for (r, t_list, _, b64) in chunk_items]
+
+            # Attach up to 5 images per single API call (e.g., 5 x 3 = 15 images in 3 Gemini calls!)
+            preds_by_task = await evaluate_multi_image_bundle_across_models(
                 client=client,
                 model_ids=req.models,
-                recipe=rec,
-                task=task,
-                image_jpeg_b64=img_b64,
+                strip_items=eval_input,
                 api_keys=req.api_keys,
+                rate_limit_free_tier=is_cost_saving,
             )
+            call_counter += 1
+            run_state["api_calls_per_model"] = call_counter
 
-            # Persist in SQLite
-            db_rows = []
-            for p in preds:
-                db_rows.append({
-                    "run_id": run_id,
-                    "task_id": task.task_id,
+            for rec, strip_tasks, img_url, img_b64 in chunk_items:
+                global_img_idx += 1
+                first_preds = preds_by_task[strip_tasks[0].task_id]
+                bundle_tool_calls = [
+                    {
+                        "model_id": p.model_id,
+                        "model_name": p.model_name,
+                        "mode": p.mode,
+                        "tool_call_name": p.tool_call_name,
+                        "tool_call_args": p.tool_call_args or {},
+                        "latency_ms": p.latency_ms,
+                        "tokens_used": p.tokens_used,
+                    }
+                    for p in first_preds
+                ]
+
+                strip_task_reports: List[Dict[str, Any]] = []
+                for task in strip_tasks:
+                    step_counter += 1
+                    preds = preds_by_task[task.task_id]
+
+                    db_rows = []
+                    for p in preds:
+                        db_rows.append({
+                            "run_id": run_id,
+                            "task_id": task.task_id,
+                            "recipe_id": rec.recipe_id,
+                            "model_id": p.model_id,
+                            "model_name": p.model_name,
+                            "mode": p.mode,
+                            "category": task.category,
+                            "degradation_bucket": task.degradation_bucket,
+                            "glare_intensity": rec.physics.glare_intensity,
+                            "crinkle_depth": rec.physics.crinkle_depth,
+                            "camera_tilt_deg": rec.physics.camera_tilt_deg,
+                            "passed": p.passed,
+                            "score": p.score,
+                            "iou": p.iou,
+                            "latency_ms": p.latency_ms,
+                            "tokens_used": p.tokens_used,
+                            "failure_category": p.failure_category,
+                            "question": task.question,
+                            "ground_truth": task.ground_truth_display,
+                            "raw_response": p.raw_response,
+                            "normalized_prediction": p.normalized_prediction,
+                            "image_url": img_url,
+                        })
+                    await insert_eval_results(db_rows)
+
+                    sb = run_state["scoreboard"]
+                    for p in preds:
+                        entry = sb.setdefault(
+                            p.model_id,
+                            {"model_id": p.model_id, "model_name": p.model_name, "passed": 0, "total": 0, "mode": p.mode},
+                        )
+                        entry["total"] += 1
+                        if p.passed:
+                            entry["passed"] += 1
+                        entry["accuracy_pct"] = round((entry["passed"] / entry["total"]) * 100.0, 1)
+
+                    strip_task_reports.append({
+                        "task_id": task.task_id,
+                        "category": task.category,
+                        "question": task.question,
+                        "ground_truth": task.ground_truth_display,
+                        "predictions": [p.model_dump() for p in preds],
+                    })
+
+                    event_payload = {
+                        "step": step_counter,
+                        "image_index": global_img_idx,
+                        "images_tested": len(strip_batches),
+                        "images_per_call": chunk_n,
+                        "api_calls_per_model": call_counter,
+                        "total_tasks": total_tasks,
+                        "recipe": rec.model_dump(),
+                        "task": task.model_dump(),
+                        "image_url": img_url,
+                        "image_b64": img_b64,
+                        "predictions": [p.model_dump() for p in preds],
+                        "tool_calls": bundle_tool_calls,
+                    }
+                    run_state["current_event"] = event_payload
+                    run_state["history"].append({
+                        "step": step_counter,
+                        "task_id": task.task_id,
+                        "category_label": task.category_label,
+                        "degradation_bucket": task.degradation_bucket,
+                        "ground_truth": task.ground_truth_display,
+                        "image_url": img_url,
+                        "predictions": [p.model_dump() for p in preds],
+                    })
+                    run_state["completed_tasks"] = step_counter
+
+                scan_entry = {
+                    "image_index": global_img_idx,
+                    "batch_call_index": call_counter,
                     "recipe_id": rec.recipe_id,
-                    "model_id": p.model_id,
-                    "model_name": p.model_name,
-                    "mode": p.mode,
-                    "category": task.category,
-                    "degradation_bucket": task.degradation_bucket,
-                    "glare_intensity": rec.physics.glare_intensity,
-                    "crinkle_depth": rec.physics.crinkle_depth,
-                    "camera_tilt_deg": rec.physics.camera_tilt_deg,
-                    "passed": p.passed,
-                    "score": p.score,
-                    "iou": p.iou,
-                    "latency_ms": p.latency_ms,
-                    "tokens_used": p.tokens_used,
-                    "failure_category": p.failure_category,
-                    "question": task.question,
-                    "ground_truth": task.ground_truth_display,
-                    "raw_response": p.raw_response,
-                    "normalized_prediction": p.normalized_prediction,
+                    "brand_name": rec.metadata.brand_name,
+                    "dosage_str": rec.metadata.dosage_str,
+                    "exp_date": rec.metadata.exp_date,
+                    "intact_count": rec.intact_count,
+                    "popped_count": rec.popped_count,
+                    "crushed_count": rec.crushed_count,
+                    "degradation_bucket": rec.degradation_bucket,
                     "image_url": img_url,
-                })
-            await insert_eval_results(db_rows)
+                    "physics": rec.physics.model_dump(),
+                    "extracted_tool_calls": bundle_tool_calls,
+                    "tasks": strip_task_reports,
+                }
+                scans_report.append(scan_entry)
 
-            # Update running scoreboard
-            sb = run_state["scoreboard"]
-            for p in preds:
-                entry = sb.setdefault(
-                    p.model_id,
-                    {"model_id": p.model_id, "model_name": p.model_name, "passed": 0, "total": 0, "mode": p.mode},
+                # Compact live summary entry for instant UI Red/Green Per-Image Audit Matrix
+                img_all_ok = all(
+                    bool(p.get("passed"))
+                    for t_rep in strip_task_reports
+                    for p in t_rep.get("predictions", [])
                 )
-                entry["total"] += 1
-                if p.passed:
-                    entry["passed"] += 1
-                entry["accuracy_pct"] = round((entry["passed"] / entry["total"]) * 100.0, 1)
+                img_passed_cnt = sum(
+                    1
+                    for t_rep in strip_task_reports
+                    for p in t_rep.get("predictions", [])
+                    if p.get("passed")
+                )
+                img_total_cnt = sum(len(t_rep.get("predictions", [])) for t_rep in strip_task_reports)
+                if img_all_ok and img_total_cnt > 0:
+                    run_state["images_passed"] = run_state.get("images_passed", 0) + 1
+                run_state["scans_summary"].append({
+                    "image_index": global_img_idx,
+                    "brand_name": rec.metadata.brand_name,
+                    "dosage_str": rec.metadata.dosage_str,
+                    "image_url": img_url,
+                    "degradation_bucket": rec.degradation_bucket,
+                    "all_passed": img_all_ok,
+                    "passed_checks": img_passed_cnt,
+                    "total_checks": img_total_cnt,
+                    "rows": [
+                        {
+                            "category": tr["category"],
+                            "ground_truth": tr["ground_truth"],
+                            "predictions": [
+                                {
+                                    "model_id": pr["model_id"],
+                                    "model_name": pr["model_name"],
+                                    "recognized": pr["normalized_prediction"],
+                                    "raw_response": pr["raw_response"],
+                                    "passed": pr["passed"],
+                                    "iou": pr.get("iou"),
+                                    "failure_category": pr.get("failure_category"),
+                                    "reason": pr.get("reason"),
+                                }
+                                for pr in tr["predictions"]
+                            ],
+                        }
+                        for tr in strip_task_reports
+                    ],
+                })
 
-            event_payload = {
-                "step": step_idx + 1,
-                "total_tasks": len(all_items),
-                "recipe": rec.model_dump(),
-                "task": task.model_dump(),
-                "image_url": img_url,
-                "image_b64": img_b64,
-                "predictions": [p.model_dump() for p in preds],
-            }
-            run_state["current_event"] = event_payload
-            run_state["history"].append({
-                "step": step_idx + 1,
-                "task_id": task.task_id,
-                "category_label": task.category_label,
-                "degradation_bucket": task.degradation_bucket,
-                "ground_truth": task.ground_truth_display,
-                "image_url": img_url,
-                "predictions": [p.model_dump() for p in preds],
-            })
-            run_state["completed_tasks"] = step_idx + 1
+    report_obj = {
+        "run_id": run_id,
+        "generated_at_unix": time.time(),
+        "benchmark_mode": req.benchmark_mode,
+        "models": req.models,
+        "images_scanned": len(strip_batches),
+        "images_passed": run_state.get("images_passed", 0),
+        "images_per_call": chunk_n,
+        "api_calls_per_model": call_counter,
+        "total_tasks_evaluated": step_counter,
+        "scoreboard": list(run_state["scoreboard"].values()),
+        "scans": scans_report,
+    }
+    report_path = arena_dir / "report.json"
+    await asyncio.to_thread(report_path.write_text, json.dumps(report_obj, indent=2), "utf-8")
+    pdf_path = arena_dir / "report.pdf"
+    await asyncio.to_thread(generate_arena_pdf_report, report_obj, arena_dir, pdf_path)
+
+    run_state["report_url"] = f"/api/arena/{run_id}/report"
+    run_state["report_pdf_url"] = f"/api/arena/{run_id}/report.pdf"
+    run_state["report_file"] = str(report_path)
+    run_state["report_pdf_file"] = str(pdf_path)
 
     await complete_eval_run(run_id, "completed")
     run_state["status"] = "completed"
+
+
+@app.get("/api/arena/{run_id}/report")
+async def download_arena_report_json(run_id: str) -> Response:
+    """Download the complete saved multi-image JSON extraction & verification report."""
+    report_path = OUTPUT_DIR / "arena" / Path(run_id).name / "report.json"
+    if not report_path.exists():
+        raise HTTPException(status_code=404, detail="Arena JSON report not found")
+    return Response(
+        content=report_path.read_bytes(),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="phagusynth_{Path(run_id).name}_report.json"'},
+    )
+
+
+@app.get("/api/arena/{run_id}/report.pdf")
+async def download_arena_report_pdf(run_id: str) -> Response:
+    """Download the visual A4 PDF benchmark report containing per-image thumbnails and green/red diff tables."""
+    safe_id = Path(run_id).name
+    arena_dir = OUTPUT_DIR / "arena" / safe_id
+    pdf_path = arena_dir / "report.pdf"
+    if not pdf_path.exists():
+        json_path = arena_dir / "report.json"
+        if not json_path.exists():
+            raise HTTPException(status_code=404, detail="Arena PDF report not found")
+        report_obj = json.loads(json_path.read_text(encoding="utf-8"))
+        await asyncio.to_thread(generate_arena_pdf_report, report_obj, arena_dir, pdf_path)
+    return Response(
+        content=pdf_path.read_bytes(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="phagusynth_{safe_id}_report.pdf"'},
+    )
+
+
+@app.post("/api/arena/gemini-models")
+async def discover_gemini_models(
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+) -> Dict[str, Any]:
+    """Return available Vision+Text (non-Live API) Gemini models for the active key without disclosing the key."""
+    body = payload or {}
+    raw_key = body.get("api_key")
+    use_env = bool(body.get("use_server_env", True))
+    return await list_gemini_vision_models(
+        raw_key=str(raw_key) if raw_key is not None else None,
+        use_server_env=use_env,
+    )
 
 
 @app.post("/api/arena/verify-key")
@@ -695,25 +891,60 @@ async def verify_arena_key(payload: Dict[str, str]) -> Dict[str, Any]:
 
 @app.post("/api/arena/start")
 async def start_arena(req: ArenaStartRequest) -> Dict[str, Any]:
-    registry = get_model_registry()
-    valid_models = [m for m in req.models if m in registry]
-    if len(valid_models) < 1:
-        raise HTTPException(status_code=400, detail="Select at least 1 valid model")
-    req.models = valid_models[:4]
+    if req.benchmark_mode == "cost_saving":
+        # Strict free-tier guard: single Vision+Text Gemini model, max 5x3=15 images, API keys disabled
+        selected_gemini = next(
+            (
+                resolve_model_id(m)
+                for m in (req.models or [])
+                if (spec := resolve_vlm_spec(m)) is not None and spec.provider == "gemini"
+            ),
+            "gemini-3.5-flash-lite",
+        )
+        req.models = [selected_gemini]
+        req.images_per_call = max(1, min(req.images_per_call, 5))
+        req.num_strips = max(1, min(req.num_strips, req.images_per_call * 3))
+        req.api_keys = None
+    else:
+        resolved: List[str] = []
+        for m in req.models:
+            if resolve_vlm_spec(m) is not None:
+                rm = resolve_model_id(m)
+                if rm not in resolved:
+                    resolved.append(rm)
+        if len(resolved) < 1:
+            raise HTTPException(status_code=400, detail="Select at least 1 valid Vision+Text model")
+        req.models = resolved[:4]
 
     run_id = f"arena_{uuid.uuid4().hex[:8]}"
     ARENA_RUNS[run_id] = {
         "run_id": run_id,
         "status": "running",
+        "benchmark_mode": req.benchmark_mode,
+        "started_at_unix": time.time(),
         "models": req.models,
+        "images_tested": req.num_strips,
+        "images_passed": 0,
+        "images_per_call": req.images_per_call,
+        "api_calls_per_model": 0,
         "completed_tasks": 0,
         "total_tasks": req.num_strips * (len(req.task_categories) if req.task_categories else 4),
         "scoreboard": {},
         "current_event": None,
         "history": [],
+        "scans_summary": [],
+        "report_url": None,
+        "report_pdf_url": None,
     }
     asyncio.create_task(_run_arena_job(run_id, req))
-    return {"run_id": run_id, "status": "running", "models": req.models}
+    return {
+        "run_id": run_id,
+        "status": "running",
+        "models": req.models,
+        "benchmark_mode": req.benchmark_mode,
+        "num_strips": req.num_strips,
+        "images_per_call": req.images_per_call,
+    }
 
 
 @app.get("/api/arena/{run_id}")
@@ -740,11 +971,20 @@ async def ws_arena_stream(websocket: WebSocket, run_id: str) -> None:
                 await websocket.send_json({
                     "run_id": run_id,
                     "status": run_state["status"],
+                    "benchmark_mode": run_state.get("benchmark_mode", "express"),
+                    "started_at_unix": run_state.get("started_at_unix"),
+                    "images_tested": run_state.get("images_tested", 0),
+                    "images_passed": run_state.get("images_passed", 0),
+                    "images_per_call": run_state.get("images_per_call", 5),
+                    "api_calls_per_model": run_state.get("api_calls_per_model", 0),
                     "completed_tasks": run_state["completed_tasks"],
                     "total_tasks": run_state["total_tasks"],
                     "scoreboard": list(run_state["scoreboard"].values()),
                     "current_event": run_state["current_event"],
                     "recent_history": run_state["history"][-12:],
+                    "scans_summary": run_state.get("scans_summary", []),
+                    "report_url": run_state.get("report_url"),
+                    "report_pdf_url": run_state.get("report_pdf_url"),
                 })
             if run_state.get("status") in ("completed", "failed"):
                 break

@@ -21,19 +21,25 @@ from backend.gpu_renderer.blister_compositor import (
     apply_uv_displacement_and_warp_boxes,
     composite_blisters_and_pills,
     forward_warp_bboxes,
+    warp_scalar_map,
 )
 from backend.gpu_renderer.gl_context import GLOBAL_MODERNGL
 from backend.gpu_renderer.lighting_optics import (
     apply_blinn_phong_glare,
     apply_camera_and_sensor_degradation,
-    build_perspective_homographies,
+    build_hinge_homographies,
+    rotate_normals_for_hinge_fold,
 )
 from backend.gpu_renderer.noise_shaders import (
     compute_normals_from_heightmap,
     generate_heightmap_and_normals,
 )
 from backend.gpu_renderer.telemetry import GLOBAL_TELEMETRY
-from backend.gpu_renderer.texture_atlas import GPUGlyphAtlas, build_base_foil_batch
+from backend.gpu_renderer.texture_atlas import (
+    GPUGlyphAtlas,
+    build_base_foil_batch,
+    build_deformed_strip_silhouette,
+)
 
 
 @dataclass
@@ -107,9 +113,14 @@ class GPUSynthesisEngine:
         # 1. Base Albedo & Typography Layer in VRAM
         albedo, ink_mask = build_base_foil_batch(recipes, self.atlas, self.device)
 
-        # 2. CUDA Multi-Octave Perlin/Simplex Wrinkle Heightmap
+        # 2. CUDA Multi-Octave Voronoi Fold & Micro-Dot Embossing Heightmap
         foil_height, _ = generate_heightmap_and_normals(
-            B, H, W, seeds, crinkles, bends, self.device, normal_scale=18.0
+            B, H, W, seeds, crinkles, bends, self.device, normal_scale=24.0
+        )
+
+        # Build die-cut rounded-corner, folded-corner & crease-bent strip silhouette
+        strip_alpha, fold_flap_mask, fold_flap_shadow, fold_flap_height = build_deformed_strip_silhouette(
+            recipes, foil_height, H, W, self.device
         )
 
         # 3. 3D Blister & Torn-Foil Compositing
@@ -117,27 +128,49 @@ class GPUSynthesisEngine:
             albedo, ink_mask, foil_height, recipes, self.device
         )
 
+        # Apply cast contact shadow beneath curled folded corners, then draw crinkled bare silver flaps
+        comp_albedo = comp_albedo * (1.0 - fold_flap_shadow)
+        silver_back = torch.tensor([0.74, 0.78, 0.83], device=self.device, dtype=torch.float32).view(1, 3, 1, 1)
+        flap_tex = torch.clamp(silver_back + foil_height * 0.45, 0.52, 0.96)
+        comp_albedo = comp_albedo * (1.0 - fold_flap_mask) + flap_tex * fold_flap_mask
+        comp_ink = comp_ink * (1.0 - fold_flap_mask) + 0.05 * fold_flap_mask
+        combined_height = combined_height * (1.0 - fold_flap_mask * 0.45) + fold_flap_height
+        dome_spec = torch.maximum(dome_spec, fold_flap_mask * 0.80)
+
         # Recompute exact normals over combined foil + blister dome geometry
-        normals = compute_normals_from_heightmap(combined_height, scale=18.0)
+        normals = compute_normals_from_heightmap(combined_height, scale=24.0)
 
-        # 4. UV Coordinate Displacement via F.grid_sample
-        w_albedo, w_ink, w_normals, w_dome, disp_uv = apply_uv_displacement_and_warp_boxes(
-            comp_albedo, comp_ink, normals, dome_spec, recipes, crinkles, self.device
+        # 4. UV Coordinate Displacement via F.grid_sample (warps textures AND strip border together)
+        w_albedo, w_ink, w_normals, w_dome, disp_uv, w_alpha = apply_uv_displacement_and_warp_boxes(
+            comp_albedo, comp_ink, normals, dome_spec, recipes, crinkles, self.device, strip_alpha=strip_alpha
         )
+        w_height = warp_scalar_map(combined_height, disp_uv, padding_mode="zeros")
 
-        # 5. Physically Based Metallic Specular Glare (Blinn-Phong)
+        # 5. Physically Based Metallic Specular Glare (Blinn-Phong) + 12-Step Heightfield Cast Shadows
+        w_albedo, w_normals = rotate_normals_for_hinge_fold(w_albedo, w_normals, recipes, self.device)
         lit_rgb, glare_map = apply_blinn_phong_glare(
-            w_albedo, w_ink, w_normals, w_dome, recipes, self.device
+            w_albedo, w_ink, w_normals, w_dome, recipes, self.device, heightmap=w_height
         )
 
-        # 6. GPU Camera Homography & Sensor Degradation Pass
-        H_fwd, H_inv = build_perspective_homographies(recipes, self.device)
+        # 6. GPU Multi-Fold & 3D Mountain Relief Homography + Sensor Degradation Pass
+        H_fwd, H_inv, H_fwd_b, H_inv_b, hinge_params = build_hinge_homographies(recipes, self.device)
         final_rgb, warped_glare, cam_normals = apply_camera_and_sensor_degradation(
-            lit_rgb, glare_map, w_normals, recipes, H_inv, self.device
+            lit_rgb,
+            glare_map,
+            w_normals,
+            recipes,
+            H_inv,
+            self.device,
+            strip_alpha=w_alpha,
+            H_inv_b=H_inv_b,
+            hinge_params=hinge_params,
+            heightmap=w_height,
         )
 
-        # Transform all ground-truth bounding boxes analytically through UV disp + Homography
-        forward_warp_bboxes(recipes, disp_uv, H_inv, H_fwd)
+        # Transform all ground-truth bounding boxes analytically through UV disp + 3D Relief + Multi-Folds
+        forward_warp_bboxes(
+            recipes, disp_uv, H_inv, H_fwd, homography_fwd_b=H_fwd_b, hinge_params=hinge_params, heightmap=w_height
+        )
 
         # Measure real rendered glare intensity inside each warped target ROI using one CPU transfer
         glare_cpu = (warped_glare[:, 0] > 0.65).to(torch.float32).cpu().numpy()

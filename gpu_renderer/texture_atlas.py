@@ -189,9 +189,9 @@ def build_base_foil_batch(
     brush_y = torch.sin(v * 420.0 + u * 6.0) * 0.018 + torch.sin(v * 910.0) * 0.010
     albedo = albedo + brush_y
 
-    # Strip boundary coordinates
-    strip_mask = ((u >= 0.088) & (u <= 0.912) & (v >= 0.108) & (v <= 0.892)).float()
-    crimp_zone = ((u >= 0.765) & (u <= 0.912) & (v >= 0.108) & (v <= 0.892)).float()
+    # Strip zone coordinates (extended edge fill avoids dark fringe when UVs bend/fold borders)
+    strip_mask = ((u >= 0.065) & (u <= 0.935) & (v >= 0.085) & (v <= 0.915)).float()
+    crimp_zone = ((u >= 0.765) & (u <= 0.935) & (v >= 0.085) & (v <= 0.915)).float()
 
     # Slightly darker metallic foil tone inside crimp seam
     albedo = albedo - crimp_zone * 0.06
@@ -306,6 +306,77 @@ def build_base_foil_batch(
                 ink_mask[b, :, ty0:ty0 + bh, tx0:tx0 + bw], mask * 0.70
             )
 
-    # Zero out outside strip (composite later against pharmacy bench background)
+    # Soft outer mask (final rounded-corner & corner-fold cutout applied later in optics stage)
     albedo = albedo * strip_mask
     return albedo, ink_mask
+
+
+def _smoothstep_t(edge0: float, edge1: float, x: torch.Tensor) -> torch.Tensor:
+    t = torch.clamp((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _rounded_card_sdf(
+    u_pts: torch.Tensor,
+    v_pts: torch.Tensor,
+    device: torch.device,
+) -> torch.Tensor:
+    """Rounded die-cut blister card signed distance (negative inside card, positive outside)."""
+    rx_c, ry_c = 0.046, 0.068
+    du = torch.abs(u_pts - 0.50) - (0.412 - rx_c)
+    dv = torch.abs(v_pts - 0.50) - (0.392 - ry_c)
+    qx = torch.clamp(du, min=0.0) / rx_c
+    qy = torch.clamp(dv, min=0.0) / ry_c
+    in_box_d = torch.minimum(torch.maximum(du / rx_c, dv / ry_c), torch.tensor(0.0, device=device))
+    return torch.sqrt(qx * qx + qy * qy + 1e-8) - 1.0 + in_box_d
+
+
+def build_deformed_strip_silhouette(
+    recipes: List[SceneGraphRecipe],
+    foil_height: torch.Tensor,
+    H: int,
+    W: int,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Generate die-cut rounded-corner, curled folded-corner flaps & crease-warped silhouette.
+
+    Returns:
+        strip_alpha: [B, 1, H, W] smooth anti-aliased strip mask (outer cut corners clipped)
+        fold_flap_mask: [B, 1, H, W] reflected bare silver folded-over corner flap mask
+        fold_flap_shadow: [B, 1, H, W] contact shadow cast beneath curled corner flaps
+        fold_flap_height: [B, 1, H, W] 3D arched corner-flap height offset
+    """
+    B = len(recipes)
+    u = torch.linspace(0.0, 1.0, W, device=device, dtype=torch.float32).view(1, 1, 1, W)
+    v = torch.linspace(0.0, 1.0, H, device=device, dtype=torch.float32).view(1, 1, H, 1)
+    u_2d = u[0, 0]
+    v_2d = v[0, 0]
+
+    crinkles = torch.tensor(
+        [r.physics.crinkle_depth for r in recipes], device=device, dtype=torch.float32
+    ).view(B, 1, 1, 1)
+
+    edge_curve = torch.zeros((B, 1, H, W), device=device, dtype=torch.float32)
+    corner_cuts = torch.full((B, 1, H, W), -1.0, device=device, dtype=torch.float32)
+    fold_flap_mask = torch.zeros((B, 1, H, W), device=device, dtype=torch.float32)
+    fold_flap_shadow = torch.zeros((B, 1, H, W), device=device, dtype=torch.float32)
+    fold_flap_height = torch.zeros((B, 1, H, W), device=device, dtype=torch.float32)
+
+    for b, rec in enumerate(recipes):
+        cr = rec.physics.crinkle_depth
+        s = rec.seed
+        ph1 = (s % 97) * 0.13
+        ph2 = ((s * 7) % 89) * 0.17
+
+        # Broad organic foil edge bend along borders (3D corner uplift & Z-Fold hinges happen in lighting_optics)
+        bow_u = (torch.sin(v * 6.5 + ph1) * 0.008 + torch.cos(v * 11.2 + ph2) * 0.004) * (0.25 + cr)
+        bow_v = (torch.sin(u * 5.8 + ph2) * 0.010 + torch.cos(u * 10.4 + ph1) * 0.005) * (0.25 + cr)
+        edge_curve[b] = bow_u[0] + bow_v[0]
+
+    sdf_round = _rounded_card_sdf(u, v, device)
+    height_pull = torch.abs(foil_height) * (0.14 + 0.22 * crinkles)
+    combined_sdf = sdf_round + edge_curve * 12.0 + height_pull * 2.2
+    combined_sdf = torch.maximum(combined_sdf, corner_cuts * 24.0)
+
+    strip_alpha = 1.0 - _smoothstep_t(-0.045, 0.045, combined_sdf)
+    return strip_alpha, fold_flap_mask, fold_flap_shadow, fold_flap_height

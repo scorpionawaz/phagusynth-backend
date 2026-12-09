@@ -23,6 +23,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
         aiosqlite>=0.21.0 \
         numpy>=2.0.0 \
         pillow>=11.0.0 \
+        reportlab>=4.2.0 \
         websockets>=14.0 \
         pytest>=8.0.0 && \
     pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
